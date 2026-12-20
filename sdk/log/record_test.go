@@ -1283,6 +1283,12 @@ func TestApplyAttrLimitsTruncation(t *testing.T) {
 			want:  log.StringValue("This "),
 		},
 		{
+			name:  "ReplacementRuneTruncated",
+			limit: 5,
+			input: log.StringValue(strings.Repeat("\uFFFD", 1000)),
+			want:  log.StringValue(strings.Repeat("\uFFFD", 5)),
+		},
+		{
 			name:  "LongBytesTruncated",
 			limit: 5,
 			input: log.BytesValue([]byte("This is a very long byte array")),
@@ -1408,6 +1414,20 @@ func TestTruncate(t *testing.T) {
 				{3, "こんにちは", "こんに"},
 				{5, "こんにちは", "こんにちは"},
 				{12, "こんにちは", "こんにちは"},
+			},
+		},
+
+		{
+			name: "ReplacementRune",
+			groups: []group{
+				{5, strings.Repeat("\uFFFD", 1000), strings.Repeat("\uFFFD", 5)},
+				{5, strings.Repeat("\uFFFD", 100) + "abcdef", strings.Repeat("\uFFFD", 5)},
+				{2, "a\uFFFDbcd", "a\uFFFD"},
+				{3, "ab\uFFFDcd", "ab\uFFFD"},
+				{2, "a\uFFFD", "a\uFFFD"},
+				{0, "\uFFFD", ""},
+				{2, "a\x80\uFFFDcd", "a\uFFFD"},
+				{3, "a\uFFFD\x80cd", "a\uFFFDc"},
 			},
 		},
 
@@ -1630,6 +1650,7 @@ func BenchmarkTruncate(b *testing.B) {
 	b.Run("Short", run(10, "Short Text"))
 	b.Run("ASCII", run(5, "Hello, World!"))
 	b.Run("ValidUTF-8", run(10, "hello 😊 world 🌍🚀"))
+	b.Run("ReplacementRune", run(5, strings.Repeat("\uFFFD", 100)))
 	b.Run("InvalidUTF-8", run(6, "€"[0:2]+"hello€€"))
 	b.Run("MixedUTF-8", run(14, "\x80😊\x80 Hello\x80World🌍\x80🚀\x80"))
 }
