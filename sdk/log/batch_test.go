@@ -7,13 +7,11 @@ import (
 	"bytes"
 	"context"
 	stdlog "log"
-	"slices"
 	"strconv"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/go-logr/stdr"
 	"github.com/stretchr/testify/assert"
@@ -24,18 +22,18 @@ import (
 	"go.opentelemetry.io/otel/log"
 )
 
-type concurrentBuffer struct {
+type syncBuffer struct {
 	b bytes.Buffer
 	m sync.Mutex
 }
 
-func (b *concurrentBuffer) Write(p []byte) (n int, err error) {
+func (b *syncBuffer) Write(p []byte) (n int, err error) {
 	b.m.Lock()
 	defer b.m.Unlock()
 	return b.b.Write(p)
 }
 
-func (b *concurrentBuffer) String() string {
+func (b *syncBuffer) String() string {
 	b.m.Lock()
 	defer b.m.Unlock()
 	return b.b.String()
@@ -53,10 +51,6 @@ func TestEmptyBatchConfig(t *testing.T) {
 }
 
 func TestNewBatchConfig(t *testing.T) {
-	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
-		t.Log(err)
-	}))
-
 	testcases := []struct {
 		name    string
 		envars  map[string]string
@@ -70,7 +64,6 @@ func TestNewBatchConfig(t *testing.T) {
 				expInterval:     newSetting(dfltExpInterval),
 				expTimeout:      newSetting(dfltExpTimeout),
 				expMaxBatchSize: newSetting(dfltExpMaxBatchSize),
-				expBufferSize:   newSetting(dfltExpBufferSize),
 			},
 		},
 		{
@@ -87,7 +80,6 @@ func TestNewBatchConfig(t *testing.T) {
 				expInterval:     newSetting(time.Microsecond),
 				expTimeout:      newSetting(time.Hour),
 				expMaxBatchSize: newSetting(2),
-				expBufferSize:   newSetting(3),
 			},
 		},
 		{
@@ -103,7 +95,6 @@ func TestNewBatchConfig(t *testing.T) {
 				expInterval:     newSetting(100 * time.Millisecond),
 				expTimeout:      newSetting(1000 * time.Millisecond),
 				expMaxBatchSize: newSetting(1),
-				expBufferSize:   newSetting(dfltExpBufferSize),
 			},
 		},
 		{
@@ -120,7 +111,6 @@ func TestNewBatchConfig(t *testing.T) {
 				expInterval:     newSetting(dfltExpInterval),
 				expTimeout:      newSetting(dfltExpTimeout),
 				expMaxBatchSize: newSetting(dfltExpMaxBatchSize),
-				expBufferSize:   newSetting(dfltExpBufferSize),
 			},
 		},
 		{
@@ -136,7 +126,6 @@ func TestNewBatchConfig(t *testing.T) {
 				expInterval:     newSetting(dfltExpInterval),
 				expTimeout:      newSetting(dfltExpTimeout),
 				expMaxBatchSize: newSetting(dfltExpMaxBatchSize),
-				expBufferSize:   newSetting(dfltExpBufferSize),
 			},
 		},
 		{
@@ -160,7 +149,6 @@ func TestNewBatchConfig(t *testing.T) {
 				expInterval:     newSetting(time.Microsecond),
 				expTimeout:      newSetting(time.Hour),
 				expMaxBatchSize: newSetting(2),
-				expBufferSize:   newSetting(2),
 			},
 		},
 		{
@@ -175,7 +163,30 @@ func TestNewBatchConfig(t *testing.T) {
 				expInterval:     newSetting(dfltExpInterval),
 				expTimeout:      newSetting(dfltExpTimeout),
 				expMaxBatchSize: newSetting(1),
-				expBufferSize:   newSetting(3),
+			},
+		},
+		{
+			name: "DefaultBatchLessThanOrEqualToOptionQSize",
+			options: []BatchProcessorOption{
+				WithMaxQueueSize(1),
+			},
+			want: batchConfig{
+				maxQSize:        newSetting(1),
+				expInterval:     newSetting(dfltExpInterval),
+				expTimeout:      newSetting(dfltExpTimeout),
+				expMaxBatchSize: newSetting(1),
+			},
+		},
+		{
+			name: "DefaultBatchLessThanOrEqualToEnvironmentQSize",
+			envars: map[string]string{
+				envarMaxQSize: "1",
+			},
+			want: batchConfig{
+				maxQSize:        newSetting(1),
+				expInterval:     newSetting(dfltExpInterval),
+				expTimeout:      newSetting(dfltExpTimeout),
+				expMaxBatchSize: newSetting(1),
 			},
 		},
 	}
@@ -194,11 +205,15 @@ func TestBatchProcessor(t *testing.T) {
 	ctx := t.Context()
 
 	t.Run("NilExporter", func(t *testing.T) {
-		assert.NotPanics(t, func() { NewBatchProcessor(nil) })
+		var b *BatchProcessor
+		assert.NotPanics(t, func() { b = NewBatchProcessor(nil) })
+		assert.NoError(t, b.OnEmit(ctx, new(Record)))
+		assert.NoError(t, b.ForceFlush(ctx))
+		assert.NoError(t, b.Shutdown(ctx))
 	})
 
 	t.Run("Polling", func(t *testing.T) {
-		e := newTestExporter(nil)
+		e := &testExporter{}
 		const size = 15
 		b := NewBatchProcessor(
 			e,
@@ -207,29 +222,31 @@ func TestBatchProcessor(t *testing.T) {
 			WithExportInterval(time.Nanosecond),
 			WithExportTimeout(time.Hour),
 		)
+		defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
 		for range size {
 			assert.NoError(t, b.OnEmit(ctx, new(Record)))
 		}
 		var got []Record
-		assert.Eventually(t, func() bool {
+		assert.EventuallyWithT(t, func(c *assert.CollectT) {
 			for _, r := range e.Records() {
 				got = append(got, r...)
 			}
-			return len(got) == size
+			assert.Len(c, got, size)
 		}, 2*time.Second, time.Microsecond)
 		_ = b.Shutdown(ctx)
 	})
 
 	t.Run("Enabled", func(t *testing.T) {
-		e := newTestExporter(nil)
+		e := &testExporter{}
 		b := NewBatchProcessor(e)
+		defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
 		enabled := b.Enabled(ctx, EnabledParameters{})
 		assert.True(t, enabled, "Enabled should return true")
 	})
 
 	t.Run("OnEmit", func(t *testing.T) {
 		const batch = 10
-		e := newTestExporter(nil)
+		e := &testExporter{}
 		b := NewBatchProcessor(
 			e,
 			WithMaxQueueSize(10*batch),
@@ -237,20 +254,55 @@ func TestBatchProcessor(t *testing.T) {
 			WithExportInterval(time.Hour),
 			WithExportTimeout(time.Hour),
 		)
+		defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
 		for range 10 * batch {
 			assert.NoError(t, b.OnEmit(ctx, new(Record)))
 		}
-		assert.Eventually(t, func() bool {
-			return e.ExportN() > 1
+		assert.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.Greater(c, e.ExportN(), 1)
 		}, 2*time.Second, time.Microsecond, "multi-batch flush")
 
 		assert.NoError(t, b.Shutdown(ctx))
 		assert.GreaterOrEqual(t, e.ExportN(), 10)
 	})
 
+	t.Run("ScheduledExportError", func(t *testing.T) {
+		original := otel.GetErrorHandler()
+		handled := make(chan error, 1)
+		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
+			select {
+			case handled <- err:
+			default:
+			}
+		}))
+		t.Cleanup(func() { otel.SetErrorHandler(original) })
+
+		e := &testExporter{
+			ExportFunc: func(context.Context, []Record) error {
+				return assert.AnError
+			},
+		}
+		b := NewBatchProcessor(
+			e,
+			WithMaxQueueSize(1),
+			WithExportInterval(time.Hour),
+		)
+		defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
+
+		require.NoError(t, b.OnEmit(ctx, new(Record)))
+		select {
+		case err := <-handled:
+			assert.ErrorIs(t, err, assert.AnError)
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for scheduled export error")
+		}
+	})
+
 	t.Run("RetriggerFlushNonBlocking", func(t *testing.T) {
-		e := newTestExporter(nil)
+		e := &testExporter{}
 		e.ExportTrigger = make(chan struct{})
+		var release sync.Once
+		releaseExport := func() { release.Do(func() { close(e.ExportTrigger) }) }
 
 		const batch = 10
 		b := NewBatchProcessor(
@@ -260,44 +312,45 @@ func TestBatchProcessor(t *testing.T) {
 			WithExportInterval(time.Hour),
 			WithExportTimeout(time.Hour),
 		)
+		defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
+		defer releaseExport()
 		for range 2 * batch {
 			assert.NoError(t, b.OnEmit(ctx, new(Record)))
 		}
 
 		var n int
-		require.Eventually(t, func() bool {
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
 			n = e.ExportN()
-			return n > 0
+			assert.Positive(c, n)
 		}, 2*time.Second, time.Microsecond, "blocked export not attempted")
 
-		var err error
-		require.Eventually(t, func() bool {
-			err = b.OnEmit(ctx, new(Record))
-			return true
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.NoError(c, b.OnEmit(ctx, new(Record)))
 		}, time.Second, time.Microsecond, "OnEmit blocked")
-		assert.NoError(t, err)
 
 		e.ExportTrigger <- struct{}{}
-		assert.Eventually(t, func() bool {
-			return e.ExportN() > n
+		assert.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.Greater(c, e.ExportN(), n)
 		}, 2*time.Second, time.Microsecond, "flush not retriggered")
 
-		close(e.ExportTrigger)
+		releaseExport()
 		assert.NoError(t, b.Shutdown(ctx))
 		assert.Equal(t, 3, e.ExportN())
 	})
 
 	t.Run("Shutdown", func(t *testing.T) {
 		t.Run("Error", func(t *testing.T) {
-			e := newTestExporter(assert.AnError)
+			e := &testExporter{Err: assert.AnError}
 			b := NewBatchProcessor(e)
+			defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
 			assert.ErrorIs(t, b.Shutdown(ctx), assert.AnError, "exporter error not returned")
 			assert.NoError(t, b.Shutdown(ctx))
 		})
 
 		t.Run("Multiple", func(t *testing.T) {
-			e := newTestExporter(nil)
+			e := &testExporter{}
 			b := NewBatchProcessor(e)
+			defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
 
 			const shutdowns = 3
 			for range shutdowns {
@@ -307,8 +360,9 @@ func TestBatchProcessor(t *testing.T) {
 		})
 
 		t.Run("OnEmit", func(t *testing.T) {
-			e := newTestExporter(nil)
+			e := &testExporter{}
 			b := NewBatchProcessor(e)
+			defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
 			assert.NoError(t, b.Shutdown(ctx))
 
 			want := e.ExportN()
@@ -317,18 +371,20 @@ func TestBatchProcessor(t *testing.T) {
 		})
 
 		t.Run("ForceFlush", func(t *testing.T) {
-			e := newTestExporter(nil)
+			e := &testExporter{}
 			b := NewBatchProcessor(e)
+			defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
 
 			assert.NoError(t, b.OnEmit(ctx, new(Record)))
 			assert.NoError(t, b.Shutdown(ctx))
 
+			want := e.ForceFlushN()
 			assert.NoError(t, b.ForceFlush(ctx))
-			assert.Equal(t, 0, e.ForceFlushN(), "ForceFlush called after shutdown")
+			assert.Equal(t, want, e.ForceFlushN(), "ForceFlush called after shutdown")
 		})
 
 		t.Run("CanceledContext", func(t *testing.T) {
-			e := newTestExporter(nil)
+			e := &testExporter{}
 			e.ExportTrigger = make(chan struct{})
 			t.Cleanup(func() { close(e.ExportTrigger) })
 			b := NewBatchProcessor(e)
@@ -338,12 +394,21 @@ func TestBatchProcessor(t *testing.T) {
 			cancel()
 
 			assert.ErrorIs(t, b.Shutdown(c), context.Canceled)
+			require.Eventually(t, func() bool {
+				select {
+				case <-b.done:
+					return true
+				default:
+					return false
+				}
+			}, 2*time.Second, time.Microsecond, "processor shutdown did not finish")
+			assert.Equal(t, 1, e.ShutdownN(), "exporter Shutdown calls")
 		})
 	})
 
 	t.Run("ForceFlush", func(t *testing.T) {
 		t.Run("Flush", func(t *testing.T) {
-			e := newTestExporter(assert.AnError)
+			e := &testExporter{Err: assert.AnError}
 			b := NewBatchProcessor(
 				e,
 				WithMaxQueueSize(100),
@@ -351,7 +416,7 @@ func TestBatchProcessor(t *testing.T) {
 				WithExportInterval(time.Hour),
 				WithExportTimeout(time.Hour),
 			)
-			t.Cleanup(func() { _ = b.Shutdown(ctx) })
+			defer func() { assert.ErrorIs(t, b.Shutdown(t.Context()), assert.AnError) }()
 
 			r := new(Record)
 			r.SetBody(log.BoolValue(true))
@@ -367,93 +432,95 @@ func TestBatchProcessor(t *testing.T) {
 			}
 		})
 
-		t.Run("ErrorPartialFlush", func(t *testing.T) {
-			e := newTestExporter(nil)
-			e.ExportTrigger = make(chan struct{})
-
-			ctxErrCalled := make(chan struct{})
-			orig := ctxErr
-			ctxErr = func(ctx context.Context) error {
-				close(ctxErrCalled)
-				return orig(ctx)
-			}
-			t.Cleanup(func() { ctxErr = orig })
-
-			const batch = 1
-			b := NewBatchProcessor(
-				e,
-				WithMaxQueueSize(10*batch),
-				WithExportMaxBatchSize(batch),
-				WithExportInterval(time.Hour),
-				WithExportTimeout(time.Hour),
-			)
-
-			// Enqueue 10 x "batch size" amount of records.
-			for range 10 * batch {
-				require.NoError(t, b.OnEmit(ctx, new(Record)))
-			}
-			assert.Eventually(t, func() bool {
-				return e.ExportN() > 0 && len(b.exporter.input) == cap(b.exporter.input)
-			}, 2*time.Second, time.Microsecond)
-			// 1 export being performed, 1 export in buffer chan, >1 batch
-			// still in queue that an attempt to flush will be made on.
-			//
-			// Stop the poll routine to prevent contention with the queue lock.
-			// This is outside of "normal" operations, but we are testing if
-			// ForceFlush will return the correct error when an EnqueueExport
-			// fails and not if ForceFlush will ever get the queue lock in high
-			// throughput situations.
-			close(b.pollDone)
-			<-b.pollDone
-
-			// Cancel the flush ctx from the start so errPartialFlush is
-			// returned right away.
-			fCtx, cancel := context.WithCancel(ctx)
-			cancel()
-
-			errCh := make(chan error, 1)
-			go func() {
-				errCh <- b.ForceFlush(fCtx)
-				close(errCh)
-			}()
-			// Wait for ctxErrCalled to close before closing ExportTrigger so
-			// we know the errPartialFlush will be returned in ForceFlush.
-			<-ctxErrCalled
-			close(e.ExportTrigger)
-
-			err := <-errCh
-			assert.ErrorIs(t, err, errPartialFlush, "partial flush error")
-			assert.ErrorIs(t, err, context.Canceled, "ctx canceled error")
-		})
-
 		t.Run("CanceledContext", func(t *testing.T) {
-			e := newTestExporter(nil)
+			e := &testExporter{}
 			e.ExportTrigger = make(chan struct{})
 			b := NewBatchProcessor(e)
-			t.Cleanup(func() { _ = b.Shutdown(ctx) })
+			var release sync.Once
+			releaseExport := func() { release.Do(func() { close(e.ExportTrigger) }) }
+			defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
+			defer releaseExport()
 
 			r := new(Record)
 			r.SetBody(log.BoolValue(true))
 			_ = b.OnEmit(ctx, r)
-			t.Cleanup(func() { _ = b.Shutdown(ctx) })
-			t.Cleanup(func() { close(e.ExportTrigger) })
-
 			c, cancel := context.WithCancel(ctx)
 			cancel()
 			assert.ErrorIs(t, b.ForceFlush(c), context.Canceled)
 		})
 	})
 
+	t.Run("CanceledWhileWaiting", func(t *testing.T) {
+		blockedExporter := func() (*testExporter, <-chan struct{}, func()) {
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			e := &testExporter{
+				ExportFunc: func(context.Context, []Record) error {
+					close(started)
+					<-release
+					return nil
+				},
+			}
+			return e, started, func() { once.Do(func() { close(release) }) }
+		}
+
+		t.Run("ForceFlush", func(t *testing.T) {
+			exp, exportStarted, unblock := blockedExporter()
+			b := NewBatchProcessor(
+				exp,
+				WithExportInterval(time.Hour),
+			)
+			defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
+			defer unblock()
+
+			require.NoError(t, b.OnEmit(t.Context(), new(Record)))
+			ctx, cancel := context.WithCancel(t.Context())
+			flushErr := make(chan error, 1)
+			go func() { flushErr <- b.ForceFlush(ctx) }()
+
+			<-exportStarted
+			cancel()
+			assert.ErrorIs(t, <-flushErr, context.Canceled)
+		})
+
+		t.Run("Shutdown", func(t *testing.T) {
+			exp, exportStarted, unblock := blockedExporter()
+			shutdownDone := make(chan struct{})
+			exp.ShutdownFunc = func(context.Context) error {
+				close(shutdownDone)
+				return nil
+			}
+			b := NewBatchProcessor(
+				exp,
+				WithMaxQueueSize(1),
+				WithExportInterval(time.Hour),
+			)
+			defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
+			defer unblock()
+
+			require.NoError(t, b.OnEmit(t.Context(), new(Record)))
+			<-exportStarted
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+			defer cancel()
+			assert.ErrorIs(t, b.Shutdown(ctx), context.DeadlineExceeded)
+			unblock()
+			<-shutdownDone
+		})
+	})
+
 	t.Run("DroppedLogs", func(t *testing.T) {
 		orig := global.GetLogger()
 		t.Cleanup(func() { global.SetLogger(orig) })
-		// Use concurrentBuffer for concurrent-safe reading.
-		buf := new(concurrentBuffer)
+		buf := new(syncBuffer)
 		stdr.SetVerbosity(1)
 		global.SetLogger(stdr.New(stdlog.New(buf, "", 0)))
 
-		e := newTestExporter(nil)
+		e := &testExporter{}
 		e.ExportTrigger = make(chan struct{})
+		var release sync.Once
+		releaseExport := func() { release.Do(func() { close(e.ExportTrigger) }) }
 
 		b := NewBatchProcessor(
 			e,
@@ -462,67 +529,360 @@ func TestBatchProcessor(t *testing.T) {
 			WithExportInterval(time.Hour),
 			WithExportTimeout(time.Hour),
 		)
+		defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
+		defer releaseExport()
 		r := new(Record)
 		// First record will be blocked by testExporter.Export
 		assert.NoError(t, b.OnEmit(ctx, r), "exported record")
-		require.Eventually(t, func() bool {
-			return e.ExportN() > 0
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.Positive(c, e.ExportN())
 		}, 2*time.Second, time.Microsecond, "blocked export not attempted")
 
-		// Second record will be written to export queue
-		assert.NoError(t, b.OnEmit(ctx, r), "export queue record")
-		require.Eventually(t, func() bool {
-			return len(b.exporter.input) == cap(b.exporter.input)
-		}, 2*time.Second, time.Microsecond, "blocked queue read not attempted")
-
-		// Third record will be written to BatchProcessor.q
+		// The second record is queued while Export is blocked. The third
+		// replaces it because the queue is full.
 		assert.NoError(t, b.OnEmit(ctx, r), "first queued")
-		// The previous record will be dropped, as the new one will be written to BatchProcessor.q
 		assert.NoError(t, b.OnEmit(ctx, r), "second queued")
 
+		releaseExport()
+
 		wantMsg := `"level"=1 "msg"="dropped log records" "dropped"=1`
-		assert.Eventually(t, func() bool {
-			return strings.Contains(buf.String(), wantMsg)
+		assert.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.Contains(c, buf.String(), wantMsg)
 		}, 2*time.Second, time.Microsecond)
 
-		close(e.ExportTrigger)
 		_ = b.Shutdown(ctx)
 	})
+}
 
-	t.Run("ConcurrentSafe", func(t *testing.T) {
-		const goRoutines = 10
+// TestBatchProcessorExporterBackpressureNoBusyLoop is a regression test for
+// CVE-2026-81872. While the exporter is blocked and the queue holds more than
+// a full batch, the processor must wait for the in-flight export instead of
+// repeatedly re-triggering itself and re-copying queued records.
+func TestBatchProcessorExporterBackpressureNoBusyLoop(t *testing.T) {
+	const batch = 10
 
-		e := newTestExporter(nil)
-		b := NewBatchProcessor(e)
+	exportStarted := make(chan struct{})
+	releaseExport := make(chan struct{})
+	var startOnce, release sync.Once
+	e := &testExporter{
+		ExportFunc: func(context.Context, []Record) error {
+			startOnce.Do(func() { close(exportStarted) })
+			<-releaseExport
+			return nil
+		},
+	}
+	b := NewBatchProcessor(
+		e,
+		WithMaxQueueSize(10*batch),
+		WithExportMaxBatchSize(batch),
+		WithExportInterval(time.Hour),
+		WithExportTimeout(time.Hour),
+	)
+	unblock := func() { release.Do(func() { close(releaseExport) }) }
+	defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
+	defer unblock()
 
-		ctx, cancel := context.WithCancel(ctx)
-		var wg sync.WaitGroup
-		for range goRoutines - 1 {
-			wg.Go(func() {
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					default:
-						assert.NoError(t, b.OnEmit(ctx, new(Record)))
-						// Ignore partial flush errors.
-						_ = b.ForceFlush(ctx)
-					}
-				}
-			})
+	ctx := t.Context()
+	// Fill the queue so a full batch is always ready while the first export
+	// is blocked.
+	var emitted int
+	for range 10 * batch {
+		require.NoError(t, b.OnEmit(ctx, new(Record)))
+		emitted++
+	}
+	<-exportStarted
+
+	// Keep size-triggering OnEmit calls flowing while the exporter is
+	// backpressured. Once the queue is full every one of them drops a record.
+	deadline := time.Now().Add(100 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		require.NoError(t, b.OnEmit(ctx, new(Record)))
+		emitted++
+	}
+
+	// The worker must stay parked in the single in-flight export: no further
+	// export attempts, no further dequeues, and no polling of the queue. Each
+	// polling pass consumes the dropped-records counter, so it must still hold
+	// every record dropped since the export started.
+	assert.Equal(t, 1, e.ExportN(), "exports attempted while exporter blocked")
+	b.q.Lock()
+	qLen := b.q.len
+	b.q.Unlock()
+	assert.Equal(t, 10*batch, qLen, "queue length")
+	assert.Equal(
+		t, uint64(emitted-batch-qLen), b.q.dropped.Load(),
+		"queue polled while exporter blocked",
+	)
+
+	// Once the exporter makes progress, queued batches are exported.
+	unblock()
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Greater(c, e.ExportN(), 1)
+	}, 2*time.Second, time.Microsecond, "export not resumed after backpressure")
+}
+
+// TestBatchProcessorForceFlushBackpressureNoBusyLoop is a regression test for
+// CVE-2026-81872. A ForceFlush issued while the exporter is blocked must wait
+// for the worker rather than spinning and re-copying the queue until its
+// context expires.
+func TestBatchProcessorForceFlushBackpressureNoBusyLoop(t *testing.T) {
+	const batch = 10
+
+	exportStarted := make(chan struct{})
+	releaseExport := make(chan struct{})
+	var startOnce, release sync.Once
+	e := &testExporter{
+		ExportFunc: func(context.Context, []Record) error {
+			startOnce.Do(func() { close(exportStarted) })
+			<-releaseExport
+			return nil
+		},
+	}
+	b := NewBatchProcessor(
+		e,
+		WithMaxQueueSize(10*batch),
+		WithExportMaxBatchSize(batch),
+		WithExportInterval(time.Hour),
+		WithExportTimeout(time.Hour),
+	)
+	unblock := func() { release.Do(func() { close(releaseExport) }) }
+	defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
+	defer unblock()
+
+	ctx := t.Context()
+	for range 10 * batch {
+		require.NoError(t, b.OnEmit(ctx, new(Record)))
+	}
+	<-exportStarted
+
+	// Hold the queue lock. A ForceFlush that polls the queue while the
+	// exporter is backpressured blocks here instead of waiting for the
+	// exporter goroutine and honoring its deadline.
+	b.q.Lock()
+	var unlockOnce sync.Once
+	unlock := func() { unlockOnce.Do(b.q.Unlock) }
+	defer unlock()
+
+	fCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	flushErr := make(chan error, 1)
+	go func() { flushErr <- b.ForceFlush(fCtx) }()
+	select {
+	case err := <-flushErr:
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(10 * time.Second):
+		unlock()
+		t.Fatal("ForceFlush polled the queue while the exporter was blocked")
+	}
+	unlock()
+
+	assert.Equal(t, 1, e.ExportN(), "exports attempted while exporter blocked")
+	assert.Zero(t, e.ForceFlushN(), "exporter ForceFlush called while blocked")
+}
+
+func TestBatchProcessorForceFlushExportError(t *testing.T) {
+	e := &testExporter{}
+	e.ExportFunc = func(context.Context, []Record) error {
+		return assert.AnError
+	}
+
+	b := NewBatchProcessor(
+		e,
+		WithExportMaxBatchSize(10),
+		WithExportInterval(time.Hour),
+	)
+	defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
+
+	require.NoError(t, b.OnEmit(t.Context(), new(Record)))
+	err := b.ForceFlush(t.Context())
+	assert.ErrorIs(t, err, assert.AnError)
+	assert.Equal(t, 1, e.ExportN())
+	assert.Equal(t, 1, e.ForceFlushN())
+}
+
+func TestBatchProcessorCanceledFlushRetainsQueue(t *testing.T) {
+	e := &testExporter{}
+	b := NewBatchProcessor(
+		e,
+		WithMaxQueueSize(2),
+		WithExportMaxBatchSize(2),
+		WithExportInterval(time.Hour),
+	)
+	defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
+	r := new(Record)
+	r.SetBody(log.BoolValue(true))
+	require.NoError(t, b.OnEmit(t.Context(), r))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	assert.ErrorIs(t, b.ForceFlush(ctx), context.Canceled)
+	assert.Zero(t, e.ExportN(), "Export calls")
+	assert.Zero(t, e.ForceFlushN(), "ForceFlush calls")
+
+	require.NoError(t, b.ForceFlush(t.Context()))
+	records := e.Records()
+	require.Len(t, records, 1, "exported batches")
+	require.Len(t, records[0], 1, "exported records")
+	assert.Equal(t, *r, records[0][0])
+}
+
+// In this version Shutdown does not call the exporter's ForceFlush, so the
+// serialized Shutdown sequence is the final export followed by the exporter
+// Shutdown.
+func TestBatchProcessorShutdownExportsBeforeExporterShutdown(t *testing.T) {
+	var calls []string
+	e := &testExporter{}
+	e.ExportFunc = func(context.Context, []Record) error {
+		calls = append(calls, "export")
+		return nil
+	}
+	e.ForceFlushFunc = func(context.Context) error {
+		calls = append(calls, "force flush")
+		return nil
+	}
+	e.ShutdownFunc = func(context.Context) error {
+		calls = append(calls, "shutdown")
+		return nil
+	}
+
+	b := NewBatchProcessor(
+		e,
+		WithExportInterval(time.Hour),
+	)
+	defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
+	require.NoError(t, b.OnEmit(t.Context(), new(Record)))
+	require.NoError(t, b.Shutdown(t.Context()))
+
+	assert.Equal(t, []string{"export", "shutdown"}, calls)
+}
+
+func TestBatchProcessorForceFlushErrorShutdownConcurrentSafe(t *testing.T) {
+	exportStarted := make(chan struct{})
+	releaseExport := make(chan struct{})
+	var release sync.Once
+
+	e := &testExporter{}
+	e.ExportFunc = func(context.Context, []Record) error {
+		close(exportStarted)
+		<-releaseExport
+		return assert.AnError
+	}
+
+	b := NewBatchProcessor(
+		e,
+		WithExportInterval(time.Hour),
+	)
+	unblock := func() { release.Do(func() { close(releaseExport) }) }
+	defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
+	defer unblock()
+	require.NoError(t, b.OnEmit(t.Context(), new(Record)))
+
+	flushErr := make(chan error, 1)
+	go func() { flushErr <- b.ForceFlush(t.Context()) }()
+	<-exportStarted
+
+	shutdownErr := make(chan error, 1)
+	go func() { shutdownErr <- b.Shutdown(t.Context()) }()
+	unblock()
+
+	assert.ErrorIs(t, <-flushErr, assert.AnError)
+	assert.NoError(t, <-shutdownErr)
+}
+
+func TestBatchProcessorSerializesExporterCallsConcurrentSafe(t *testing.T) {
+	// Track all exporter entry points with the same counters so an overlap
+	// between any combination of calls raises maxActive above one.
+	var (
+		active    atomic.Int32
+		maxActive atomic.Int32
+	)
+	call := func() {
+		n := active.Add(1)
+		for {
+			old := maxActive.Load()
+			if n <= old || maxActive.CompareAndSwap(old, n) {
+				break
+			}
 		}
+		// Keep the callback active long enough for a concurrent call to enter if
+		// the BatchProcessor stops serializing exporter calls.
+		time.Sleep(time.Microsecond)
+		active.Add(-1)
+	}
 
-		require.Eventually(t, func() bool {
-			return e.ExportN() > 0
-		}, 2*time.Second, time.Microsecond, "export before shutdown")
+	e := &testExporter{}
+	e.ExportFunc = func(context.Context, []Record) error {
+		call()
+		return nil
+	}
+	e.ForceFlushFunc = func(context.Context) error {
+		call()
+		return nil
+	}
+	e.ShutdownFunc = func(context.Context) error {
+		call()
+		return nil
+	}
 
+	b := NewBatchProcessor(
+		e,
+		WithMaxQueueSize(64),
+		WithExportMaxBatchSize(8),
+		WithExportInterval(time.Millisecond),
+	)
+	defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
+
+	// Keep emission and flush traffic in flight so Shutdown races with work
+	// already being handled instead of only exercising the stopped fast path.
+	var wg sync.WaitGroup
+	// Use a child context as the shared stop signal for the looping callers.
+	// Canceling it also unblocks a pending ForceFlush if the test exits early.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	for range 4 {
 		wg.Go(func() {
-			assert.NoError(t, b.Shutdown(ctx))
-			cancel()
+			for ctx.Err() == nil {
+				_ = b.OnEmit(ctx, new(Record))
+			}
 		})
+	}
+	for range 4 {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				_ = b.ForceFlush(ctx)
+			}
+		})
+	}
 
-		wg.Wait()
-	})
+	// Ensure the ordinary export and flush paths reached the exporter before
+	// initiating Shutdown and testing serialization of the terminal call.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Positive(c, e.ExportN(), "Export calls")
+		assert.Positive(c, e.ForceFlushN(), "ForceFlush calls")
+	}, 10*time.Second, time.Microsecond, "exporter methods not exercised")
+	require.NoError(t, b.Shutdown(t.Context()))
+	cancel()
+	wg.Wait()
+
+	assert.Equal(t, int32(1), maxActive.Load(), "concurrent exporter calls")
+	assert.Zero(t, active.Load(), "active exporter calls")
+	assert.Equal(t, 1, e.ShutdownN(), "Shutdown calls")
+}
+
+func TestBatchProcessorConcurrentSafe(t *testing.T) {
+	e := &testExporter{}
+	b := NewBatchProcessor(e)
+	defer func() { assert.NoError(t, b.Shutdown(t.Context())) }()
+
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			_ = b.OnEmit(t.Context(), new(Record))
+			_ = b.ForceFlush(t.Context())
+			_ = b.Shutdown(t.Context())
+		})
+	}
+	wg.Wait()
 }
 
 func TestQueue(t *testing.T) {
@@ -541,19 +901,24 @@ func TestQueue(t *testing.T) {
 	t.Run("Enqueue", func(t *testing.T) {
 		const size = 2
 		q := newQueue(size)
+		enqueue := func(r Record) int {
+			n, accepted := q.Enqueue(r)
+			assert.True(t, accepted)
+			return n
+		}
 
 		var notR Record
 		notR.SetBody(log.IntValue(10))
 
-		assert.Equal(t, 1, q.Enqueue(notR), "incomplete batch")
+		assert.Equal(t, 1, enqueue(notR), "incomplete batch")
 		assert.Equal(t, 1, q.len, "length")
 		assert.Equal(t, size, q.cap, "capacity")
 
-		assert.Equal(t, 2, q.Enqueue(r), "complete batch")
+		assert.Equal(t, 2, enqueue(r), "complete batch")
 		assert.Equal(t, 2, q.len, "length")
 		assert.Equal(t, size, q.cap, "capacity")
 
-		assert.Equal(t, 2, q.Enqueue(r), "overflow batch")
+		assert.Equal(t, 2, enqueue(r), "overflow batch")
 		assert.Equal(t, 2, q.len, "length")
 		assert.Equal(t, size, q.cap, "capacity")
 
@@ -563,12 +928,12 @@ func TestQueue(t *testing.T) {
 	t.Run("Dropped", func(t *testing.T) {
 		q := newQueue(1)
 
-		_ = q.Enqueue(r)
-		_ = q.Enqueue(r)
+		_, _ = q.Enqueue(r)
+		_, _ = q.Enqueue(r)
 		assert.Equal(t, uint64(1), q.Dropped(), "fist")
 
-		_ = q.Enqueue(r)
-		_ = q.Enqueue(r)
+		_, _ = q.Enqueue(r)
+		_, _ = q.Enqueue(r)
 		assert.Equal(t, uint64(2), q.Dropped(), "second")
 	})
 
@@ -582,7 +947,7 @@ func TestQueue(t *testing.T) {
 		assert.Equal(t, []Record{r}, q.Flush(), "flushed")
 	})
 
-	t.Run("TryFlush", func(t *testing.T) {
+	t.Run("Dequeue", func(t *testing.T) {
 		const size = 3
 		q := newQueue(size)
 		for range size - 1 {
@@ -592,25 +957,29 @@ func TestQueue(t *testing.T) {
 		}
 
 		buf := make([]Record, 1)
-		f := func([]Record) bool { return false }
-		assert.Equal(t, size-1, q.TryDequeue(buf, f), "not flushed")
-		require.Equal(t, size-1, q.len, "length")
-		require.NotSame(t, q.read, q.write, "read ring advanced")
+		n, remaining := q.Dequeue(buf)
+		assert.Equal(t, 1, n, "dequeued")
+		assert.Equal(t, size-2, remaining, "remaining")
+		assert.Equal(t, []Record{r}, buf, "records")
+		assert.Equal(t, Record{}, q.read.Prev().Value, "retained record")
 
-		var flushed []Record
-		f = func(r []Record) bool {
-			flushed = append(flushed, r...)
-			return true
-		}
-		if assert.Equal(t, size-2, q.TryDequeue(buf, f), "did not flush len(buf)") {
-			assert.Equal(t, []Record{r}, flushed, "Records")
-		}
+		buf = make([]Record, size)
+		n, remaining = q.Dequeue(buf)
+		assert.Equal(t, 1, n, "dequeued")
+		assert.Zero(t, remaining, "remaining")
+		assert.Equal(t, []Record{r}, buf[:n], "records")
+	})
 
-		buf = slices.Grow(buf, size)
-		flushed = flushed[:0]
-		if assert.Equal(t, 0, q.TryDequeue(buf, f), "did not flush len(queue)") {
-			assert.Equal(t, []Record{r}, flushed, "Records")
-		}
+	t.Run("Close", func(t *testing.T) {
+		q := newQueue(1)
+		_, accepted := q.Enqueue(r)
+		require.True(t, accepted)
+
+		q.Close()
+		assert.Equal(t, []Record{r}, q.Flush())
+		_, accepted = q.Enqueue(r)
+		assert.False(t, accepted)
+		assert.Empty(t, q.Flush())
 	})
 
 	t.Run("ConcurrentSafe", func(t *testing.T) {
@@ -633,7 +1002,7 @@ func TestQueue(t *testing.T) {
 		for range goRoutines {
 			go func() {
 				defer wg.Done()
-				b.Enqueue(Record{})
+				_, _ = b.Enqueue(Record{})
 				flushed <- b.Flush()
 			}()
 		}
@@ -646,30 +1015,100 @@ func TestQueue(t *testing.T) {
 	})
 }
 
-func BenchmarkBatchProcessorOnEmit(b *testing.B) {
-	r := new(Record)
-	body := log.BoolValue(true)
-	r.SetBody(body)
+func TestQueueCloseConcurrentSafe(t *testing.T) {
+	const writers = 32
+	q := newQueue(writers)
+	start := make(chan struct{})
+	accepted := make(chan int64, writers)
 
-	rSize := unsafe.Sizeof(r) + unsafe.Sizeof(body)
-	ctx := b.Context()
+	var wg sync.WaitGroup
+	for i := range writers {
+		wg.Go(func() {
+			<-start
+			var r Record
+			r.SetBody(log.IntValue(i))
+			if _, ok := q.Enqueue(r); ok {
+				accepted <- int64(i)
+			}
+		})
+	}
+	flushed := make(chan []Record, 1)
+	wg.Go(func() {
+		<-start
+		q.Close()
+		flushed <- q.Flush()
+	})
+
+	close(start)
+	wg.Wait()
+	close(accepted)
+
+	var want []int64
+	for id := range accepted {
+		want = append(want, id)
+	}
+	var got []int64
+	for _, r := range <-flushed {
+		got = append(got, r.Body().AsInt64())
+	}
+	assert.ElementsMatch(t, want, got)
+	assert.Zero(t, q.Len())
+	_, ok := q.Enqueue(Record{})
+	assert.False(t, ok)
+}
+
+type blockingExporter struct {
+	release chan struct{}
+}
+
+func (e *blockingExporter) Export(ctx context.Context, _ []Record) error {
+	select {
+	case <-e.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (*blockingExporter) ForceFlush(context.Context) error { return nil }
+
+func (*blockingExporter) Shutdown(context.Context) error { return nil }
+
+func BenchmarkBatchProcessorOnEmitExporterBlocked(b *testing.B) {
+	exp := &blockingExporter{
+		release: make(chan struct{}),
+	}
 	bp := NewBatchProcessor(
-		defaultNoopExporter,
-		WithMaxQueueSize(b.N+1),
-		WithExportMaxBatchSize(b.N+1),
+		exp,
 		WithExportInterval(time.Hour),
 		WithExportTimeout(time.Hour),
 	)
-	b.Cleanup(func() { _ = bp.Shutdown(ctx) })
+	defer func() { assert.NoError(b, bp.Shutdown(b.Context())) }()
+	defer close(exp.release)
 
-	b.SetBytes(int64(rSize))
+	ctx := b.Context()
+	r := new(Record)
 	b.ReportAllocs()
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
-		var err error
 		for pb.Next() {
-			err = bp.OnEmit(ctx, r)
+			_ = bp.OnEmit(ctx, r)
 		}
-		_ = err
 	})
+}
+
+func BenchmarkBatchProcessorForceFlush(b *testing.B) {
+	bp := NewBatchProcessor(noopExporter{}, WithExportInterval(time.Hour))
+	defer func() { assert.NoError(b, bp.Shutdown(b.Context())) }()
+
+	ctx := b.Context()
+	r := new(Record)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		b.StopTimer()
+		_ = bp.OnEmit(ctx, r)
+		b.StartTimer()
+		_ = bp.ForceFlush(ctx)
+	}
 }
